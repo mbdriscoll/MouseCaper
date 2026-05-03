@@ -1,0 +1,17 @@
+# Build artifacts
+mousecaper/build/
+Retro68-build/
+
+# External toolchain (clone separately)
+Retro68/
+
+# Copyrighted / large assets
+assets/*.ROM
+assets/*.zip
+assets/System753.dsk
+assets/HelloWorld.dsk
+
+# macOS resource fork junk
+.rsrc/
+.finf/
+Desktop

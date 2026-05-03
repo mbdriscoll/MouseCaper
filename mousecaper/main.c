@@ -57,6 +57,8 @@ typedef struct {
     short sightRange;         /* 0 = no vision */
     float halfAngle;          /* radians, for drawing */
     float cosHalfAngleSq;     /* precomputed for vision check */
+    float cosHalfAngle;       /* precomputed for cone drawing */
+    float sinHalfAngle;       /* precomputed for cone drawing */
 
     Rect chaseRegion;         /* CHASER only */
     short chasing;
@@ -90,9 +92,14 @@ typedef struct {
 static WindowPtr gWin;
 static BitMap gOffBits;
 static GrafPort gOffPort;
+static BitMap gBgBits;
+static GrafPort gBgPort;
 static Game gG;
+static float gDt = 1.0f;
+static unsigned long gLastTick = 0;
 
 static short iabs(short v) { return v < 0 ? -v : v; }
+static void renderBackground(void);
 static short sqrShort(short v) { return v * v; }
 
 static short randRange(short lo, short hi)
@@ -110,6 +117,16 @@ static short ptInsideWalls(Pt2 p, short margin)
             return 1;
     }
     return 0;
+}
+
+static Pt2 resolveMove(Pt2 oldPos, Pt2 newPos, short radius)
+{
+    if (!ptInsideWalls(newPos, radius)) return newPos;
+    Pt2 slideX; slideX.x = newPos.x; slideX.y = oldPos.y;
+    if (!ptInsideWalls(slideX, radius)) return slideX;
+    Pt2 slideY; slideY.x = oldPos.x; slideY.y = newPos.y;
+    if (!ptInsideWalls(slideY, radius)) return slideY;
+    return oldPos;
 }
 
 static void addWall(short l, short t, short r, short b)
@@ -155,6 +172,8 @@ static Cat *addCat(CatType type, short x, short y, const Pt2 *pts, short n,
     c->halfAngle = halfAngleDeg * (float)M_PI / 180.0f;
     float ch = cos(c->halfAngle);
     c->cosHalfAngleSq = ch * ch;
+    c->cosHalfAngle = ch;
+    c->sinHalfAngle = sin(c->halfAngle);
     c->chasing = 0;
     c->chaseTimer = 0;
     SetRect(&c->chaseRegion, 0, 0, SCREEN_W, SCREEN_H);
@@ -270,24 +289,30 @@ static void randomLevel(void)
     }
 
     gG.state = ST_AIMING;
+    renderBackground();
 }
 
-static void initOffscreen(void)
+static void initBitmap(BitMap *bm, GrafPort *port)
 {
     short rb = ((SCREEN_W + 15) >> 4) << 1;
-    gOffBits.baseAddr = NewPtr((long)rb * SCREEN_H);
-    gOffBits.rowBytes = rb;
-    SetRect(&gOffBits.bounds, 0, 0, SCREEN_W, SCREEN_H);
-
-    OpenPort(&gOffPort);
-    SetPortBits(&gOffBits);
+    bm->baseAddr = NewPtr((long)rb * SCREEN_H);
+    bm->rowBytes = rb;
+    SetRect(&bm->bounds, 0, 0, SCREEN_W, SCREEN_H);
+    OpenPort(port);
+    SetPortBits(bm);
     PortSize(SCREEN_W, SCREEN_H);
     MovePortTo(0, 0);
     Rect r;
     SetRect(&r, 0, 0, SCREEN_W, SCREEN_H);
-    RectRgn(gOffPort.visRgn, &r);
+    RectRgn(port->visRgn, &r);
     ClipRect(&r);
     EraseRect(&r);
+}
+
+static void initOffscreen(void)
+{
+    initBitmap(&gOffBits, &gOffPort);
+    initBitmap(&gBgBits, &gBgPort);
 }
 
 /* ---------- Vision ---------- */
@@ -350,29 +375,15 @@ static void drawExit(void)
 static void drawCone(const Cat *c, Pattern *pat)
 {
     if (c->sightRange <= 0) return;
-    float baseAngle = atan2(c->fy, c->fx);
     float r = (float)c->sightRange;
-    short x1 = c->pos.x + (short)(r * cos(baseAngle - c->halfAngle));
-    short y1 = c->pos.y + (short)(r * sin(baseAngle - c->halfAngle));
-    short x2 = c->pos.x + (short)(r * cos(baseAngle + c->halfAngle));
-    short y2 = c->pos.y + (short)(r * sin(baseAngle + c->halfAngle));
+    float ch = c->cosHalfAngle, sh = c->sinHalfAngle;
+    short x1 = c->pos.x + (short)(r * (c->fx * ch + c->fy * sh));
+    short y1 = c->pos.y + (short)(r * (-c->fx * sh + c->fy * ch));
+    short x2 = c->pos.x + (short)(r * (c->fx * ch - c->fy * sh));
+    short y2 = c->pos.y + (short)(r * (c->fx * sh + c->fy * ch));
     PenPat(pat);
-    MoveTo(c->pos.x, c->pos.y);
-    LineTo(x1, y1);
-    MoveTo(c->pos.x, c->pos.y);
-    LineTo(x2, y2);
-    /* dotted curved edge: a few segments along the arc */
-    short prevX = x1, prevY = y1;
-    short steps = 8;
-    for (short i = 1; i <= steps; i++) {
-        float a = baseAngle - c->halfAngle +
-                  (2.0f * c->halfAngle) * (float)i / (float)steps;
-        short nx = c->pos.x + (short)(r * cos(a));
-        short ny = c->pos.y + (short)(r * sin(a));
-        MoveTo(prevX, prevY);
-        LineTo(nx, ny);
-        prevX = nx; prevY = ny;
-    }
+    MoveTo(c->pos.x, c->pos.y); LineTo(x1, y1);
+    MoveTo(c->pos.x, c->pos.y); LineTo(x2, y2);
     PenPat(&qd.black);
 }
 
@@ -471,21 +482,24 @@ static void drawHUD(void)
     drawButton();
 }
 
-static void render(void)
+static void renderBackground(void)
 {
-    SetPort(&gOffPort);
-    EraseRect(&gOffPort.portRect);
+    SetPort(&gBgPort);
+    EraseRect(&gBgPort.portRect);
     for (short i = 0; i < gG.wallCount; i++) PaintRect(&gG.walls[i]);
     drawExit();
     drawCheese();
+    SetPort(&gOffPort);
+}
+
+static void render(void)
+{
+    SetPort(&gOffPort);
+    CopyBits(&gBgBits, &gOffBits, &gBgBits.bounds, &gOffBits.bounds, srcCopy, NULL);
     drawPath();
     drawCats();
     drawMouseChar(gG.mousePos);
     drawHUD();
-}
-
-static void blit(void)
-{
     SetPort(gWin);
     Rect r = gOffBits.bounds;
     CopyBits(&gOffBits, &((GrafPtr)gWin)->portBits, &r, &r, srcCopy, NULL);
@@ -498,23 +512,36 @@ static void recordPath(void)
     gG.path[0] = gG.mousePos;
     gG.pathLen = 1;
     gG.pathIdx = 1;
-
-    Point lastSample;
-    GetMouse(&lastSample);
+    Pt2 tip = gG.mousePos;
 
     while (StillDown() && gG.pathLen < MAX_PATH) {
         Point p;
         GetMouse(&p);
-        short dx = p.h - lastSample.h;
-        short dy = p.v - lastSample.v;
-        if (dx * dx + dy * dy >= 16) {
-            gG.path[gG.pathLen].x = p.h;
-            gG.path[gG.pathLen].y = p.v;
-            gG.pathLen++;
-            lastSample = p;
-            render();
-            blit();
+        Pt2 cursor; cursor.x = p.h; cursor.y = p.v;
+
+        /* Step toward cursor in 4px increments, sliding around walls. */
+        short changed = 0;
+        for (short steps = 0; steps < 48 && gG.pathLen < MAX_PATH; steps++) {
+            short dx = cursor.x - tip.x, dy = cursor.y - tip.y;
+            short adx = iabs(dx), ady = iabs(dy);
+            if (adx + ady < 4) break;
+            Pt2 desired;
+            if (adx >= ady) {
+                short sx = dx > 0 ? 4 : -4;
+                desired.x = tip.x + sx;
+                desired.y = tip.y + (adx ? (short)(((long)dy * 4) / adx) : 0);
+            } else {
+                short sy = dy > 0 ? 4 : -4;
+                desired.y = tip.y + sy;
+                desired.x = tip.x + (ady ? (short)(((long)dx * 4) / ady) : 0);
+            }
+            Pt2 slid = resolveMove(tip, desired, MOUSE_RADIUS);
+            if (slid.x == tip.x && slid.y == tip.y) break;
+            tip = slid;
+            gG.path[gG.pathLen++] = tip;
+            changed = 1;
         }
+        if (changed) render();
     }
     if (gG.pathLen >= 2) {
         gG.state = ST_FOLLOWING;
@@ -535,6 +562,7 @@ static void checkPickups(void)
         if (dx * dx + dy * dy < pickupSq) {
             gG.cheeseAlive[i] = 0;
             gG.cheeseRemaining--;
+            renderBackground();
         }
     }
 }
@@ -561,24 +589,30 @@ static void stepMouseFollow(void)
         gG.pathIdx = 0;
         return;
     }
+    short spd = (short)(MOUSE_SPEED * gDt + 0.5f);
+    if (spd < 1) spd = 1;
     Pt2 t = gG.path[gG.pathIdx];
     short dx = t.x - gG.mousePos.x;
     short dy = t.y - gG.mousePos.y;
     short adx = iabs(dx), ady = iabs(dy);
-    if (adx + ady <= MOUSE_SPEED) {
+    Pt2 oldMousePos = gG.mousePos;
+    if (adx + ady <= spd) {
         gG.mousePos = t;
         gG.pathIdx++;
     } else if (adx > ady) {
-        short sx = dx > 0 ? MOUSE_SPEED : -MOUSE_SPEED;
-        short sy = adx == 0 ? 0 : (short)(((long)dy * MOUSE_SPEED) / adx);
+        short sx = dx > 0 ? spd : -spd;
+        short sy = adx == 0 ? 0 : (short)(((long)dy * spd) / adx);
         gG.mousePos.x += sx;
         gG.mousePos.y += sy;
     } else {
-        short sy = dy > 0 ? MOUSE_SPEED : -MOUSE_SPEED;
-        short sx = ady == 0 ? 0 : (short)(((long)dx * MOUSE_SPEED) / ady);
+        short sy = dy > 0 ? spd : -spd;
+        short sx = ady == 0 ? 0 : (short)(((long)dx * spd) / ady);
         gG.mousePos.x += sx;
         gG.mousePos.y += sy;
     }
+    gG.mousePos = resolveMove(oldMousePos, gG.mousePos, MOUSE_RADIUS);
+    if (gG.mousePos.x == oldMousePos.x && gG.mousePos.y == oldMousePos.y)
+        gG.pathIdx++;
     checkPickups();
     checkExit();
 }
@@ -655,7 +689,10 @@ static void stepCats(void)
         }
 
         Pt2 oldPos = c->pos;
-        stepTowardPoint(&c->pos, target, speed);
+        short scaledSpd = (short)(speed * gDt + 0.5f);
+        if (scaledSpd < 1) scaledSpd = 1;
+        stepTowardPoint(&c->pos, target, scaledSpd);
+        c->pos = resolveMove(oldPos, c->pos, CAT_RADIUS);
 
         if (c->pos.x == oldPos.x && c->pos.y == oldPos.y) {
             /* arrived; advance patrol if appropriate */
@@ -702,7 +739,7 @@ int main(void)
 
     Rect bounds;
     SetRect(&bounds, 4, 44, 4 + SCREEN_W, 44 + SCREEN_H);
-    gWin = NewWindow(NULL, &bounds, "\pMouse Caper",
+    gWin = NewWindow(NULL, &bounds, "\pMouse Caper v007",
                      true, documentProc, (WindowPtr)-1, true, 0);
     SetPort(gWin);
 
@@ -710,18 +747,26 @@ int main(void)
     SetRect(&gG.buttonRect, SCREEN_W - 76, 4, SCREEN_W - 8, 22);
     srand((unsigned)TickCount());
     randomLevel();
+    gLastTick = TickCount();
 
     EventRecord ev;
     short done = 0;
     while (!done) {
+        {
+            unsigned long now = TickCount();
+            unsigned long elapsed = now - gLastTick;
+            if (elapsed < 1) elapsed = 1;
+            if (elapsed > 10) elapsed = 10;
+            gDt = elapsed / 2.0f;
+            gLastTick = now;
+        }
         if (gG.state != ST_WON && gG.state != ST_CAUGHT) {
             stepMouseFollow();
             stepCats();
             checkCaught();
         }
         render();
-        blit();
-        if (WaitNextEvent(everyEvent, &ev, 2, NULL)) {
+        if (WaitNextEvent(everyEvent, &ev, 0, NULL)) {
             switch (ev.what) {
                 case mouseDown: {
                     WindowPtr w;
@@ -752,7 +797,9 @@ int main(void)
                 }
                 case updateEvt: {
                     BeginUpdate((WindowPtr)ev.message);
-                    blit();
+                    SetPort(gWin);
+                    Rect ur = gOffBits.bounds;
+                    CopyBits(&gOffBits, &((GrafPtr)gWin)->portBits, &ur, &ur, srcCopy, NULL);
                     EndUpdate((WindowPtr)ev.message);
                     break;
                 }
